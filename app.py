@@ -9,9 +9,26 @@ Big Five (ビッグファイブ) 性格診断 Web アプリ
 Streamlit Community Cloud で公開できます (README.md 参照)。
 """
 
+import io
+import re
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+
+# 日本語フォント（Streamlit Cloud でも文字化けしないように）。
+# 無い環境では英語ラベルにフォールバックする。
+try:
+    import japanize_matplotlib  # noqa: F401
+
+    _JP_FONT = True
+except Exception:
+    _JP_FONT = False
 
 # --------------------------------------------------------------------------
 # 因子の定義
@@ -82,6 +99,21 @@ ITEMS = [
     ("O", +1, "アイデアにあふれている", "Am full of ideas."),
 ]
 
+# 短縮版（各因子 2 項目・計 10 項目）。ITEMS から代表的なマーカーを抜粋。
+# 各因子で「順方向 + 逆転」の 1 組にして偏りを抑えている。
+ITEMS_10 = [
+    ("E", +1, "パーティーでは場を盛り上げる方だ", "Am the life of the party."),
+    ("A", +1, "他人の気持ちに共感する", "Sympathize with others' feelings."),
+    ("C", +1, "いつも準備を整えている", "Am always prepared."),
+    ("N", +1, "すぐにストレスを感じる", "Get stressed out easily."),
+    ("O", +1, "想像力が豊かだ", "Have a vivid imagination."),
+    ("E", -1, "あまり話さない", "Don't talk a lot."),
+    ("A", -1, "他人のことをあまり気にかけない", "Feel little concern for others."),
+    ("C", -1, "物を元の場所に戻し忘れることが多い", "Often forget to put things back in their proper place."),
+    ("N", -1, "たいていリラックスしている", "Am relaxed most of the time."),
+    ("O", -1, "抽象的な考えに興味がない", "Am not interested in abstract ideas."),
+]
+
 LIKERT = {
     1: "1: まったく当てはまらない",
     2: "2: あまり当てはまらない",
@@ -105,15 +137,20 @@ INTERPRET = {
 }
 
 
-def score_answers(answers: dict) -> dict:
-    """回答(1-5)から各因子の合計点・パーセントを計算する。"""
+def score_answers(answers: dict, items: list) -> dict:
+    """回答(1-5)から各因子の合計点・パーセントを計算する。
+
+    項目数に依存せず、各因子の項目数に応じて 0〜100 に正規化する。
+    """
     raw = {f: 0 for f in FACTORS}
-    for idx, (factor, sign, *_rest) in enumerate(ITEMS):
+    count = {f: 0 for f in FACTORS}
+    for idx, (factor, sign, *_rest) in enumerate(items):
         resp = answers[idx]
         raw[factor] += resp if sign > 0 else (6 - resp)
-    # 各因子 10 項目 → 素点 10〜50、パーセント 0〜100
-    pct = {f: (raw[f] - 10) / 40 * 100 for f in FACTORS}
-    return {"raw": raw, "pct": pct}
+        count[factor] += 1
+    # 各因子: 素点の範囲は count〜count*5 → 0〜100 に変換
+    pct = {f: (raw[f] - count[f]) / (count[f] * 4) * 100 for f in FACTORS}
+    return {"raw": raw, "pct": pct, "count": count}
 
 
 def radar_chart(pct: dict) -> go.Figure:
@@ -138,6 +175,49 @@ def radar_chart(pct: dict) -> go.Figure:
     return fig
 
 
+def result_image_jpeg(pct: dict, user_id: str = "") -> bytes:
+    """結果（レーダーチャート＋スコア＋ID）を JPEG 画像のバイト列で返す。"""
+    labels = [
+        FACTORS[f]["name_ja"] if _JP_FONT else FACTORS[f]["name_en"] for f in FACTORS
+    ]
+    values = [pct[f] for f in FACTORS]
+    n = len(labels)
+    angles = np.linspace(0, 2 * np.pi, n, endpoint=False).tolist()
+    ang = angles + angles[:1]
+    vals = values + values[:1]
+
+    fig = plt.figure(figsize=(6, 6.6))
+    ax = fig.add_subplot(111, polar=True)
+    ax.set_theta_offset(np.pi / 2)
+    ax.set_theta_direction(-1)
+    ax.set_ylim(0, 100)
+    ax.set_xticks(angles)
+    ax.set_xticklabels(labels, fontsize=12)
+    ax.set_yticks([20, 40, 60, 80, 100])
+    ax.set_yticklabels(["20", "40", "60", "80", "100"], fontsize=8, color="gray")
+    ax.plot(ang, vals, color="#4C78A8", linewidth=2)
+    ax.fill(ang, vals, color="#4C78A8", alpha=0.25)
+
+    title = "ビッグファイブ性格診断" if _JP_FONT else "Big Five Result"
+    if user_id:
+        title += f"   ID: {user_id}"
+    ax.set_title(title, fontsize=14, pad=26)
+
+    score_txt = "   ".join(f"{lab}: {v:.0f}" for lab, v in zip(labels, values))
+    fig.text(0.5, 0.03, score_txt, ha="center", fontsize=9)
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="jpeg", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def safe_filename(user_id: str) -> str:
+    """ファイル名に使えるようIDを整える。空なら 'result'。"""
+    base = re.sub(r"[^\w\-]", "_", user_id.strip())
+    return base or "result"
+
+
 # --------------------------------------------------------------------------
 # 画面
 # --------------------------------------------------------------------------
@@ -145,30 +225,50 @@ st.set_page_config(page_title="ビッグファイブ性格診断", page_icon="�
 
 st.title("🧠 ビッグファイブ性格診断")
 st.caption(
-    "IPIP-50（パブリックドメイン尺度）による簡易診断です。"
-    "50 問すべてに直感で回答してください。医療・臨床目的ではありません。"
+    "IPIP（パブリックドメイン尺度）による簡易診断です。"
+    "各問に直感で回答してください。医療・臨床目的ではありません。"
 )
 
+# 診断の長さを選択（フォームの外に置くことで、切り替え時に質問が入れ替わる）
+version = st.radio(
+    "診断のボリューム",
+    ["じっくり版（50問）", "かんたん版（10問）"],
+    horizontal=True,
+    help="かんたん版は各因子2問ずつの短縮版です。じっくり版ほど精度は高くありません。",
+)
+items = ITEMS if version.startswith("じっくり") else ITEMS_10
+n_items = len(items)
+
 with st.form("bigfive"):
+    user_id = st.text_input(
+        "ID（任意）",
+        placeholder="例: 被験者番号やニックネーム",
+        help="結果の画像・CSVのファイル名や見出しに使われます。空欄でも構いません。",
+    )
+    st.divider()
     answers = {}
-    for idx, (factor, sign, ja, en) in enumerate(ITEMS):
+    for idx, (factor, sign, ja, en) in enumerate(items):
         answers[idx] = st.radio(
             f"**Q{idx + 1}. {ja}**",
             options=list(LIKERT.keys()),
             format_func=lambda x: LIKERT[x],
             index=2,  # 既定は「どちらとも言えない」
             horizontal=True,
-            key=f"q{idx}",
+            key=f"q{n_items}_{idx}",  # 版ごとにキーを分ける
             help=en,
         )
-    submitted = st.form_submit_button("結果を見る", use_container_width=True, type="primary")
+    submitted = st.form_submit_button(
+        f"結果を見る（{n_items}問）", use_container_width=True, type="primary"
+    )
 
 if submitted:
-    result = score_answers(answers)
+    result = score_answers(answers, items)
     pct = result["pct"]
 
     st.divider()
     st.subheader("あなたの結果")
+    if user_id.strip():
+        st.markdown(f"**ID: {user_id.strip()}**")
 
     col1, col2 = st.columns([1, 1])
     with col1:
@@ -192,22 +292,37 @@ if submitted:
         )
 
     # 結果をダウンロード
+    per = n_items // len(FACTORS)  # 各因子あたりの項目数
     df = pd.DataFrame(
         {
+            "ID": [user_id.strip()] * len(FACTORS),
             "因子": [FACTORS[f]["name_ja"] for f in FACTORS],
             "Factor": [FACTORS[f]["name_en"] for f in FACTORS],
-            "素点(10-50)": [result["raw"][f] for f in FACTORS],
+            f"素点({per}-{per * 5})": [result["raw"][f] for f in FACTORS],
             "スコア(0-100)": [round(pct[f], 1) for f in FACTORS],
         }
     )
     st.divider()
     st.dataframe(df, hide_index=True, use_container_width=True)
-    st.download_button(
-        "結果を CSV でダウンロード",
-        df.to_csv(index=False).encode("utf-8-sig"),
-        file_name="bigfive_result.csv",
-        mime="text/csv",
-    )
+
+    fname = safe_filename(user_id)
+    dl1, dl2 = st.columns(2)
+    with dl1:
+        st.download_button(
+            "📄 結果を CSV でダウンロード",
+            df.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"bigfive_{fname}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with dl2:
+        st.download_button(
+            "🖼️ 結果を画像（JPEG）で保存",
+            result_image_jpeg(pct, user_id.strip()),
+            file_name=f"bigfive_{fname}.jpg",
+            mime="image/jpeg",
+            use_container_width=True,
+        )
 
 st.divider()
 st.caption(
